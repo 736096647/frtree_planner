@@ -1,0 +1,1370 @@
+================================================================================
+  FRTree (Free Region Tree) 导航算法 — 完整流程详解
+  基于 C++ 原始代码逐行验证
+================================================================================
+
+【目录】
+  一、系统架构总览
+  二、核心数据结构
+  三、FSM 状态机
+  四、感知：LiDAR → 感兴趣射线
+  五、核心几何：线段膨胀 → 椭圆 → 多面体
+  六、FRTree 图构建
+  七、分支选择与回溯
+  八、路径生成
+  九、ALTRO 轨迹优化
+  十、轨迹执行
+  十一、重规划检测与触发
+  十二、回溯机制详解
+  十三、完整参数表
+  十四、完整流程时序示例
+
+================================================================================
+  一、系统架构总览
+================================================================================
+
+  数据流:
+    传感器(LiDAR) → 局部地图(local_map) → 兴趣点检测(曲率计算)
+                                           ↓
+    decomposePolys() → 每条感兴趣射线生成3条线段
+                    → 每条线段膨胀为椭圆(find_ellipsoid)
+                    → 从椭圆切线构建多面体(find_polyhedron)
+                    → 添加局部包围盒(add_local_bbox)
+                    → 最终: 每条射线 → [poly_near, poly_mid, poly_far]
+                                           ↓
+    setLinearConstraintsAndVertices() → H-表示转V-表示(顶点)
+                                           ↓
+    sortPolyhedronArray() → 按 cost_to_goal 排序
+                                           ↓
+    generatePolyhedronAtIntersection() → 交集检查 + 创建 FRTree 子节点
+                                           ↓
+    updateCurrentNode() → 选最优分支 或 回溯
+                                           ↓
+    planGlobalPath() → 通过多面体中心生成路径点
+                                           ↓
+    getTrajByALTRO() → ALTRO 轨迹优化(6维状态,6维控制)
+                                           ↓
+    publishCmdCallback() → 发布速度指令 → 机器人
+
+  核心文件:
+    global_graph.h/cpp          — GraphNode + GlobalGraph 数据结构
+    dynamic_plan_manager_pop.h/cpp — 核心规划器(分解/建树/选路/路径生成)
+    dynamic_plan_fsm_pop.h/cpp  — FSM 状态机(顶层调度)
+    decomp_base.h               — 分解基类(椭圆→多面体)
+    line_segment.h              — 线段膨胀(2D/3D)
+    seed_decomp.h               — 种子点膨胀
+    ellipsoid.h                 — 椭圆类
+    polyhedron.h                — 多面体/超平面/线性约束类
+
+================================================================================
+  二、核心数据结构
+================================================================================
+
+  2.1 GraphNode (global_graph.h)
+  ┌─────────────────────────────────────────────────────────────┐
+  │ replan_pos_         Eigen::Vector3d  子目标位置             │
+  │                     = polys_[1]的顶点中心                   │
+  │                     = 第二个多面体的几何中心                 │
+  │                                                             │
+  │ polys_              vec_E<Polyhedron3D>  多面体序列         │
+  │                     [poly0, poly1, poly2] 或                │
+  │                     [poly0, poly_new, poly2] (若有交集膨胀) │
+  │                                                             │
+  │ center_list_        vector<Vector3d>  多面体中心序列        │
+  │                     [0] = polys_[0] 顶点平均 (最近多面体)   │
+  │                     [1] = 合并poly0+poly1超平面后的交集中心  │
+  │                     [2] = polys_[1] 顶点平均 (子目标!!)     │
+  │                     [3] = polys_[2] 顶点平均 (远多面体)     │
+  │                     ... (后续多面体依次追加)                 │
+  │                                                             │
+  │ cost_to_goal_       double  从最后一个多面体中心到目标的代价│
+  │                                                             │
+  │ dead_end_           bool    该分支是否死路                  │
+  │ visited_            bool    该节点是否已被访问(锁定)         │
+  │ obstacle_           bool    路径上是否检测到障碍物(early     │
+  │                             replan触发)                     │
+  │ original_replan_pos_ Vector3d  障碍物触发前的原始子目标      │
+  │ root                bool    是否为根节点                    │
+  │                                                             │
+  │ leading_ray_        Vector3d  从父节点到本节点的方向向量     │
+  │ parent_             GraphNode*  父节点                      │
+  │ child_              vector<GraphNode*>  子节点列表           │
+  └─────────────────────────────────────────────────────────────┘
+
+  2.2 GlobalGraph (global_graph.h)
+  ┌─────────────────────────────────────────────────────────────┐
+  │ start_node_         GraphNode*  根节点(起点位置)            │
+  │ visited_points_     vector<Vector3d>  已访问3D点集          │
+  │                     (膨胀: xy±1m, z±0.5m, 步长0.1m)       │
+  │ goal_               Vector3d  目标位置                      │
+  │ points_for_backtrack_  vector<Vector3d>  回溯目标点队列     │
+  │ nodes_for_backtrack_   vector<GraphNode*> 回溯节点队列      │
+  └─────────────────────────────────────────────────────────────┘
+
+  2.3 关键辅助结构 (DynamicPlanManagerPOP)
+  ┌─────────────────────────────────────────────────────────────┐
+  │ polys_visited_    vec_E<Polyhedron3D>  已访问区域多面体     │
+  │                   SeedDecomp at 位置, bbox=[0.5,0.5,0.2],  │
+  │                   dilate(0.2)                               │
+  │                                                             │
+  │ polys_deadend_    vec_E<Polyhedron3D>  死路区域多面体       │
+  │                   SeedDecomp at 位置, bbox=[1.0,1.0,0.5],  │
+  │                   dilate(0.2)                               │
+  │                                                             │
+  │ backtrackFlag_    bool  是否处于回溯模式                    │
+  │ firstreplanafterbacktrack_  bool  回溯完成后的首次重规划标记│
+  │ backtrack_node_   GraphNode*  回溯专用临时根节点            │
+  │                                                             │
+  │ goalInFirstTwoPoly_  bool  目标是否在前两个多面体的交集内   │
+  │ obs3d_odom_       vec_Vec3f  障碍物点云(odom坐标系)        │
+  │ interest_points_  vector<Vector3d>  感兴趣射线端点序列      │
+  │                   [p0_near, p0_far, p1_near, p1_far, ...]  │
+  └─────────────────────────────────────────────────────────────┘
+
+================================================================================
+  三、FSM 状态机 (dynamic_plan_fsm_pop.cpp)
+================================================================================
+
+  定时器: exec_timer_ = 5Hz (0.2s间隔)
+          replan_check_timer_ = 5Hz (0.2s间隔)
+          cmd_timer_ = 5Hz
+
+  状态转换图:
+                    ┌─────────┐
+                    │  INIT   │
+                    └────┬────┘
+                         │ (收到odom + goal)
+                         ▼
+                    ┌───────────┐
+                    │ WAIT_GOAL │◄──────────────────────────┐
+                    └─────┬─────┘                           │
+                          │ (有goal)                        │
+                          ▼                                 │
+                    ┌──────────────┐                        │
+                    │GEN_NEW_GLOBAL│  (规划失败)            │
+                    └──────┬───────┴────────────────────────┘
+                           │ (规划成功)
+                           ▼
+                    ┌────────────┐
+                    │ EXEC_LOCAL │◄──────────┐
+                    └─────┬──────┘           │
+                          │                  │
+              ┌───────────┼──────────┐       │
+              ▼           ▼          ▼       │
+          (到达目标)  (到达子目标) (需要重规划)
+              │           │          │       │
+              ▼           ▼          ▼       │
+          WAIT_GOAL   REPLAN_TRAJ ──┘       │
+                          │                  │
+                          └──────────────────┘
+
+  3.1 INIT 状态 (execFSMCallback case INIT, line 193-217)
+
+  伪代码:
+    if (!have_odom_) return;
+
+    // 1. 创建根节点
+    start_pos = odom_pos_;                          // 起点 = 当前里程计位置
+    global_graph_ptr_->setStartNode(start_pos);      // new GraphNode(), replan_pos_=start_pos
+    current_node_ = global_graph_ptr_->getStartNode();
+    current_node_->root = true;                      // 标记为根节点
+    current_node_->leading_ray_ = {0, 0, 0};         // 根节点无方向
+
+    // 2. 在起点位置膨胀一个visited多面体(防止以后返回)
+    getVisitedPoly(visited_poly, current_node_->replan_pos_);
+    //  内部: SeedDecomp at pos, bbox=[0.5,0.5,0.2], dilate(0.2)
+    polys_visited_.push_back(visited_poly);
+
+    // 3. 等待目标
+    if (!have_goal_) return;
+    changeFSMExecState(WAIT_GOAL);
+
+  3.2 WAIT_GOAL 状态 (line 221-229)
+    if (!have_goal_) return;
+    changeFSMExecState(GEN_NEW_GLOBAL);
+
+  3.3 GEN_NEW_GLOBAL 状态 (line 233-348)
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 步骤0: 等待机器人停止                                        │
+  │   if (odom_vel_.norm() > 0.1) { stopRobot(); return; }     │
+  │                                                              │
+  │ 步骤1: decomposePolys()                ← 内部已调用         │
+  │        (内部自动调用 setLinearConstraintsAndVertices)        │
+  │                                                              │
+  │ 步骤2: sortPolyhedronArray()           ← 按代价排序         │
+  │                                                              │
+  │ 步骤3: generatePolyhedronAtIntersection() ← 创建FRTree子节点│
+  │                                                              │
+  │ 步骤4: updateCurrentNode()             ← 选最优或回溯       │
+  │        if (!backtrackFlag_) {                               │
+  │          标记visited多面体                                   │
+  │        }                                                     │
+  │        current_node_->visited_ = true;  ← 锁定当前节点！     │
+  │                                                              │
+  │ 步骤5: if (!backtrackFlag_) {                               │
+  │          planGlobalPath(current_node_, start_pos_, end_pos_);│
+  │        } else {                                              │
+  │          构建回溯反向节点(见第十二节)                         │
+  │          planGlobalPath(backtrack_node_, start_pos_,         │
+  │                         points_for_backtrack_[0]);           │
+  │        }                                                     │
+  │                                                              │
+  │ 步骤6: if (success) {                                       │
+  │          getTrajByALTRO();                                   │
+  │          → EXEC_LOCAL                                        │
+  │        } else {                                              │
+  │          have_goal_ = false;                                 │
+  │          → WAIT_GOAL                                         │
+  │        }                                                     │
+  └──────────────────────────────────────────────────────────────┘
+
+  3.4 REPLAN_TRAJ 状态 (line 355-581)
+
+  与GEN_NEW_GLOBAL流程相同，但有3个分支:
+
+    Branch A: !backtrackFlag_ && !firstreplanafterbacktrack_  (正常重规划)
+      ① decomposePolys()
+      ② sortPolyhedronArray()
+      ③ generatePolyhedronAtIntersection()
+      ④ ifGoBackToParentCanGetLowerCost(node, mode=0):
+           如果true → 回溯到父节点(压入2个点:父+兄弟)
+           如果false → updateCurrentNode()
+      ⑤ planGlobalPath()
+
+    Branch B: !backtrackFlag_ && firstreplanafterbacktrack_  (回溯后首次重规划)
+      ① ifGoBackToParentCanGetLowerCost(node, mode=1):
+           如果true → 继续回溯(只压入1个点:父)
+           如果false → firstreplanafterbacktrack_=false, 正常重规划
+      ② planGlobalPath()
+
+    Branch C: backtrackFlag_  (回溯导航中)
+      ① 构建回溯反向节点
+      ② planGlobalPath() to points_for_backtrack_[0]
+
+  3.5 EXEC_LOCAL 状态 (line 584-601)
+
+    if (achieve_goal()) return;  // 检查是否到达
+    planFromCurrentTraj(planning_distance_, odom_pos_);
+    // 从全局路径中提取前方指定距离的局部轨迹
+
+================================================================================
+  四、感知：LiDAR → 感兴趣射线
+================================================================================
+
+  4.1 LiDAR点云接收 (velodyneCallback, dynamic_plan_manager_pop.cpp line 506)
+
+  伪代码:
+    // 1. ROS PointCloud2 → PCL点云 → Vec3f列表
+    obs = DecompROS::cloud_to_vec(cloud);
+
+    // 2. 裁剪范围
+    for each point in obs:
+        if x∈[-3,3] && y∈[-3,3] && z∈[-0.8,0.8]:
+            obs3d.push_back(point);
+
+    // 3. 添加地面/墙壁(密集采样填充场景边界)
+    //    x,y∈[-5,5]的地面(z∈[-0.5,0.3]), 墙壁(y=±5,z∈[-0.5,0.5])
+
+    // 4. 坐标变换: velodyne → base → odom
+    T = T_base_odom * T_velodyne_base.inverse()
+    obs3d_odom_ = T * obs3d;
+
+  4.2 曲率计算与角点检测 (local_map模块)
+
+  算法:
+    // 对每条LiDAR射线, 计算曲率
+    for i in range(N_rays):
+        curvature[i] = ||hit[i-w] + hit[i+w] - 2*hit[i]||²
+        // 窗口大小 w=5
+
+    // 按曲率排序, 取高曲率的top-N个角点
+    corner_indices = argsort(-curvature)[:N]
+    // 阈值过滤: curvature < percentile(curvature, 75%) 的丢弃
+
+    // 剪枝: 角度太近的角点只保留一个
+    pruneSimilarRaysInxyPlane(corners, angle_threshold, max_dist);
+
+  4.3 感兴趣射线格式
+
+  检测结果以 LINE_LIST 形式发布, 每条射线2个端点:
+    interest_points_ = [ray0_near, ray0_far, ray1_near, ray1_far, ...]
+    // near = 近端点(靠近机器人的自由空间点)
+    // far  = 远端点(角点位置)
+
+    重要: interest_points_[2*i+1] = near点
+          interest_points_[2*i]   = far点
+          dir = far - near  (从near指向far)
+
+================================================================================
+  五、核心几何：线段膨胀 → 椭圆 → 多面体
+================================================================================
+
+  5.1 decomposePolys() (dynamic_plan_manager_pop.cpp line 1378)
+
+  对每对感兴趣点(即每条感兴趣射线), 沿射线方向创建3条重叠线段:
+
+    for i = 0 ... interest_points_.size()/2 - 1:
+
+      // 射线方向
+      dir = interest_points_[2*i] - interest_points_[2*i+1];
+      dist = |dir|;  if (dist > 3) dist = 3;
+      dir.normalize();
+
+      // 在射线方向的3个深度区间创建线段:
+      //                                     near                far
+      //  线段1(近): pos1→pos2              |─0.05──0.45─|       |
+      //  线段2(中): pos3→pos4              |───0.40────0.70──|   |
+      //  线段3(远): pos5→pos6              |─────0.65──────0.90─|
+
+      pos1 = near + 0.05*dir*dist    // 线段1起点
+      pos2 = near + 0.45*dir*dist    // 线段1终点
+
+      pos3 = near + 0.40*dir*dist    // 线段2起点
+      pos4 = near + 0.70*dir*dist    // 线段2终点
+
+      pos5 = near + 0.65*dir*dist    // 线段3起点
+      pos6 = near + 0.90*dir*dist    // 线段3终点
+
+      // 创建3个LineSegment3D并膨胀
+      LineSegment3D line1(pos1, pos2);
+      line1.set_obs(obs3d_odom_);           // 导入障碍物点云
+      line1.set_local_bbox(Vec3f(0.7, 0.4, 0.5));  // 包围盒
+      line1.dilate(0.1);                    // 椭圆膨胀offset_x=0.1
+      polys_.push_back(line1.get_polyhedron());
+
+      LineSegment3D line2(pos3, pos4);
+      line2.set_obs(obs3d_odom_);
+      line2.set_local_bbox(Vec3f(0.7, 0.4, 0.5));
+      line2.dilate(0.1);
+      polys_.push_back(line2.get_polyhedron());
+
+      LineSegment3D line3(pos5, pos6);
+      line3.set_obs(obs3d_odom_);
+      line3.set_local_bbox(Vec3f(1, 1, 0.5));  // 远处包围盒更宽
+      line3.dilate(0.1);
+      polys_.push_back(line3.get_polyhedron());
+
+      // 记录每个多面体的中心点(线段中点)
+      points_for_poly_.push_back((pos1+pos2)/2);
+      points_for_poly_.push_back((pos3+pos4)/2);
+      points_for_poly_.push_back((pos5+pos6)/2);
+
+  最终: 每个感兴趣射线 → 3个多面体 + 3个中心点
+
+  5.2 LineSegment::dilate(offset_x) (decomp_base.h + line_segment.h)
+
+    void dilate(decimal_t offset_x):
+      ① find_ellipsoid(offset_x)   // 线段膨胀为最大椭圆
+      ② find_polyhedron()           // 椭圆切线构建多面体
+      ③ add_local_bbox(polyhedron_) // 添加边界超平面
+
+  5.2.1 find_ellipsoid_2d (line_segment.h line 138-190)
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 目的: 将线段膨胀为不包含任何障碍物的最大椭圆                  │
+  │                                                              │
+  │ ① 初始椭圆:                                                  │
+  │   f = |p1-p2| / 2                        // 半段长          │
+  │   C = f * I                               // 初始圆矩阵      │
+  │   axes = [f, f]                           // 半轴            │
+  │   C[0,0] += offset_x;  axes[0] += offset_x; // 沿线段方向延伸│
+  │                                                              │
+  │   if (axes[0] > 0):                        // 缩放           │
+  │     ratio = axes[1] / axes[0];                              │
+  │     axes *= ratio;  C *= ratio;                              │
+  │                                                              │
+  │ ② 旋转到线段坐标系:                                          │
+  │   Ri = vec2_to_rotation(p2 - p1);          // 方向→旋转矩阵  │
+  │   C = Ri * C * Ri^T;                                        │
+  │   E = Ellipsoid(C, (p1+p2)/2);             // 初始椭圆       │
+  │                                                              │
+  │ ③ 迭代收缩短轴:                                              │
+  │   obs_inside = E.points_inside(obs);       // 椭圆内障碍物   │
+  │                                                              │
+  │   while (!obs_inside.empty()):                               │
+  │     pw = E.closest_point(obs_inside);      // 最近的障碍物点 │
+  │     p_local = Ri^T * (pw - E.d_);         // 转到椭圆坐标系  │
+  │                                                              │
+  │     // 压缩短轴使pw刚好在椭圆外                              │
+  │     if (|p_local[0]| < axes[0]):                             │
+  │       new_axis1 = |p_local[1]| / sqrt(1-(p_local[0]/axes[0])²)│
+  │       if (new_axis1 < axes[1]): axes[1] = new_axis1;        │
+  │                                                              │
+  │     // 更新C矩阵                                             │
+  │     new_C = diag(axes[0], axes[1]);                          │
+  │     E.C_ = Ri * new_C * Ri^T;                                │
+  │                                                              │
+  │     // 移除现在椭圆外的障碍物                                 │
+  │     obs_inside = filter(obs_inside, pt => 1-E.dist(pt) > ε); │
+  │                                                              │
+  │  返回: 不包含任何障碍物的最大椭圆E                            │
+  └──────────────────────────────────────────────────────────────┘
+
+  5.2.2 find_ellipsoid_3d (line_segment.h line 194-280)
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 两阶段收缩:                                                  │
+  │                                                              │
+  │ Phase 1: 调整短轴(在yz平面内)                                │
+  │   与2D类似，但额外引入绕x轴旋转(roll)来对齐障碍物:           │
+  │   roll = atan2(p_local[2], p_local[1]);                     │
+  │   Rf = Ri * Rotation_X(roll);                                │
+  │   p_local = Rf^T * (pw - E.d_);                             │
+  │   调整 axes[1]（yz平面内统一缩放）                           │
+  │                                                              │
+  │ Phase 2: 调整垂直轴 axes[2]                                  │
+  │   重置C = diag(axes[0], axes[1], axes[2])                    │
+  │   dd = 1 - (p[0]/axes[0])² - (p[1]/axes[1])²               │
+  │   if (dd > ε): axes[2] = |p[2]| / sqrt(dd)                 │
+  │   迭代直到所有障碍物在椭圆外                                  │
+  └──────────────────────────────────────────────────────────────┘
+
+  5.2.3 find_polyhedron() (decomp_base.h line 63-83)
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 从椭圆构建多面体: 迭代添加切线超平面                          │
+  │                                                              │
+  │   Polyhedron Vs;                    // 空多面体              │
+  │   obs_remain = obs_;                                         │
+  │                                                              │
+  │   while (!obs_remain.empty()):                               │
+  │     // 1. 找椭圆上离最近障碍物点的切平面                      │
+  │     v = ellipsoid_.closest_hyperplane(obs_remain);           │
+  │     Vs.add(v);                      // 添加到多面体          │
+  │                                                              │
+  │     // 2. 移除被切平面排除的障碍物(保留在平面内侧的)          │
+  │     obs_tmp = [];                                            │
+  │     for pt in obs_remain:                                    │
+  │       if (v.signed_dist(pt) < 0):  // 在切平面内侧           │
+  │         obs_tmp.push_back(pt);                               │
+  │     obs_remain = obs_tmp;                                    │
+  │                                                              │
+  │   polyhedron_ = Vs;                                          │
+  │                                                              │
+  │ closest_hyperplane()原理:                                     │
+  │   closest_pt = argmin ||C⁻¹(pt-d)||                         │
+  │   n = C⁻¹ * C⁻ᵀ * (closest_pt - d)  // 椭圆表面法向量       │
+  │   return Hyperplane(closest_pt, n.normalized());             │
+  │                                                              │
+  │ 切线将椭圆(内侧)和障碍物(外侧)分离                            │
+  └──────────────────────────────────────────────────────────────┘
+
+  5.2.4 add_local_bbox() (line_segment.h line 47-85)
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 在线段局部坐标系中添加边界超平面:                             │
+  │                                                              │
+  │ 局部坐标系:                                                  │
+  │   x轴 = 线段方向 dir = normalize(p2-p1)                      │
+  │   y轴 = dir的垂直方向 dir_h                                  │
+  │   z轴 = dir × dir_h (仅3D)                                  │
+  │                                                              │
+  │ 2D: 添加4个超平面                                            │
+  │   pp1 = p1 + dir_h * bbox[1]    → plane(pp1, +dir_h) // 右界│
+  │   pp2 = p1 - dir_h * bbox[1]    → plane(pp2, -dir_h) // 左界│
+  │   pp3 = p2 + dir * bbox[0]      → plane(pp3, +dir)   // 前界│
+  │   pp4 = p1 - dir * bbox[0]      → plane(pp4, -dir)   // 后界│
+  │                                                              │
+  │ 3D: 额外添加2个垂直超平面                                     │
+  │   pp5 = p1 + dir_v * bbox[2]    → plane(pp5, +dir_v)        │
+  │   pp6 = p1 - dir_v * bbox[2]    → plane(pp6, -dir_v)        │
+  │                                                              │
+  │ bbox含义: [沿射线延伸, 垂直射线宽度, 高度]                    │
+  │   近/中: (0.7, 0.4, 0.5)                                     │
+  │   远:    (1.0, 1.0, 0.5)                                     │
+  └──────────────────────────────────────────────────────────────┘
+
+  5.3 set_obs() — 障碍物过滤 (decomp_base.h line 34-38)
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 设置障碍物时, 先用 local_bbox 构建临时多面体过滤:            │
+  │   void set_obs(obs):                                         │
+  │     vs = _make_local_bbox_polyhedron();  // 临时包围盒多面体 │
+  │     obs_ = vs.points_inside(obs);         // 只保留内部的点  │
+  │                                                              │
+  │ 这确保只有线段附近(包围盒内)的障碍物参与椭圆膨胀              │
+  └──────────────────────────────────────────────────────────────┘
+
+================================================================================
+  六、FRTree 图构建
+================================================================================
+
+  6.1 setLinearConstraintsAndVertices() (dynamic_plan_manager_pop.cpp line 667)
+
+  此函数在 decomposePolys() 末尾自动调用(不在FSM中单独调用)
+
+  对每个多面体:
+    ① 构建 LinearConstraint(Ax ≤ b)
+       cs = LinearConstraint(center_point, hyperplanes);
+       内部逻辑:
+         for each hyperplane v:
+           n = v.n_;  c = v.p_·n;
+           if (n·p0 - c > 0):  n = -n;  c = -c;  // 确保法向朝外
+           A.row(i) = n;  b(i) = c;
+
+    ② 构建 H表示矩阵 hPoly = [A | -b]
+       hPoly.row(j) = [A.row(j), -b(j)];
+
+    ③ enumerateVs(hPoly, vPoly) → V表示(顶点)
+       使用 LP(线性规划)在H表示内部找一个点
+       再用 HalfspaceIntersection 求所有顶点
+
+    ④ poly.set_vertices(vPoly);
+
+  6.2 sortPolyhedronArray() (line 700)
+
+  将每组3个多面体(对应1条射线)按cost-to-goal排序:
+
+    for i in range(0, polys.size()/3):
+      // 代价 = 连续多面体中心间距离之和 + 端点中心到目标的距离
+      cost = 0;
+      cost += |mean(poly[3i+0].vertices_) - mean(poly[3i+1].vertices_)|;
+      cost += |mean(poly[3i+1].vertices_) - mean(poly[3i+2].vertices_)|;
+      cost += |mean(poly[3i+2].vertices_) - goal_pos|;
+
+      distances.push_back(cost);
+
+      // 按代价升序排列 → 代价最小的射线排最前面
+      sort indices by distances ascending;
+      重组polys_sorted_和cost_to_goal_sorted_;
+
+  6.3 generatePolyhedronAtIntersection() (line 1036-1199)
+
+  对每组排序后的3个多面体(i = 0 ... n_groups-1):
+
+    6.3.1 estimateIntersectionVolumeAndGetNewPolyhedron(poly[0], poly[1])
+    ┌──────────────────────────────────────────────────────────────┐
+    │ ① 合并poly0和poly1的所有超平面                               │
+    │   hPoly = [A0|-b0; A1|-b1]  (组合H表示)                     │
+    │                                                              │
+    │ ② enumerateVs(hPoly, vPoly) → 交集多面体的顶点              │
+    │                                                              │
+    │ ③ 计算交集体积                                               │
+    │   poly_new = copy(poly0) + poly1的所有超平面                 │
+    │   vertices_test = cal_vertices(poly_new)  // 按面分组        │
+    │                                                              │
+    │   对每个面:                                                   │
+    │     顶点按角度排序                                            │
+    │     volume += Σ tetrahedron(center, face_center, v_i, v_{i+1})│
+    │                                                              │
+    │ ④ 判断:                                                      │
+    │   threshold = 0.8 * 0.4 * 0.3 * 6  ≈ 0.576                 │
+    │   = 机器人盒子(0.8×0.4×0.3) 体积 × 6                        │
+    │                                                              │
+    │   if (volume > threshold):                                   │
+    │     return [poly0, poly2];  // 交集够大, 不需要新多面体      │
+    │   else:                                                      │
+    │     // 交集太小(狭窄通道) → 在交集中心膨胀新多面体           │
+    │     center = vPoly.rowwise().mean();                        │
+    │     sd = SeedDecomp3D(center);                              │
+    │     sd.set_obs(obs3d_odom_);                                │
+    │     sd.set_local_bbox(Vec3f(0.6, 0.6, 0.5));               │
+    │     sd.dilate(0.2);                                         │
+    │     poly_new = sd.get_polyhedron();                          │
+    │     return [poly0, poly_new, poly2];  // 插入膨胀后的多面体  │
+    └──────────────────────────────────────────────────────────────┘
+
+    6.3.2 ifCanPassThroughShortestLine(poly[0], poly[1])
+    ┌──────────────────────────────────────────────────────────────┐
+    │ 检查两个多面体之间最窄处是否够机器人通过                      │
+    │                                                              │
+    │ ① 添加机器人高度超平面(z=odom_z)                            │
+    │   hPoly1 = [A1|-b1; 0,0,1,-odom_z]                         │
+    │   hPoly2 = [A2|-b2; 0,0,1,-odom_z]                         │
+    │   hPoly_intersect = [A1|-b1; A2|-b2; 0,0,1,-odom_z]        │
+    │                                                              │
+    │ ② enumerateVs → 得到3个顶点集                                │
+    │                                                              │
+    │ ③ 在机器人高度平面上筛选:                                    │
+    │   对vPoly_intersect中 z≈odom_z 的顶点:                      │
+    │     检查是否同时在poly1和poly2的边界上                       │
+    │     (对任一超平面: |A·v - b| < 0.01)                        │
+    │     若同时在两个边界上 → 加入候选顶点对                      │
+    │                                                              │
+    │ ④ 在候选顶点对中找最短分离线:                                │
+    │   对每对顶点(i,j):                                           │
+    │     该线段是否将start_point和end_point分离在两侧?            │
+    │     若分离且距离最近 → 记录                                  │
+    │                                                              │
+    │ ⑤ 判断: min_width > shortest_edge_length_robot_(0.32m)      │
+    │   true  → 可通过                                             │
+    │   false → 不可通过(死路)                                     │
+    └──────────────────────────────────────────────────────────────┘
+
+    6.3.3 创建子节点 — 根据节点类型的3种策略
+    ┌──────────────────────────────────────────────────────────────┐
+    │ 策略A: node->root == true (根节点)                           │
+    │   条件: 无条件接受 (dead_end检查后)                          │
+    │   过滤: 新方向与已有子节点方向夹角 > arccos(0.75)≈41°      │
+    │         (若夹角太小视为重复方向, 不添加)                     │
+    │   添加: if (|center_list_[2]-center_list_[0]| > 0.049):    │
+    │           node->child_.push_back(new_node);                 │
+    │                                                              │
+    │ 策略B: !backtrackFlag_ (非回溯, 非根)                        │
+    │   条件:                                                      │
+    │     ① 新方向·承诺方向 > -0.71  (夹角<135°, 即不反向)      │
+    │     ② 新子目标不在dead_end多面体内                          │
+    │     ③ 新子目标不在visited多面体内                           │
+    │     ④ 新方向与已有子节点方向夹角 > arccos(0.75)≈41°        │
+    │   添加: 同上                                                 │
+    │                                                              │
+    │ 策略C: backtrackFlag_ == true (回溯中)                       │
+    │   条件: 无条件接受 (不检查dead_end/visited/too_close)       │
+    │   添加: 无条件添加 (不检查距离)                              │
+    └──────────────────────────────────────────────────────────────┘
+
+    新创建的GraphNode设置:
+      new_node->replan_pos_ = polys[1].vertices_.rowwise().mean();
+      // ↑ 第二个多面体的顶点中心 = 子目标
+
+      new_node->polys_ = [poly0, poly1, poly2] (或[poly0, poly_new, poly2]);
+
+      new_node->cost_to_goal_ = cost_to_goal_sorted[i];
+
+      new_node->dead_end_ = !ifCanPassThroughShortestLine(...);
+
+      new_node->leading_ray_ = end_pos - start_pos;
+      // ↑ 从当前节点的子目标位置指向新节点的子目标位置
+
+      getCenterListForNode(new_node);
+      // 计算 center_list_[0]=poly0中心, [1]=交集中心, [2]=poly1中心, ...
+      // 详见6.4
+
+  6.4 getCenterListForNode() (line 1494-1528)
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 计算节点的 center_list_:                                      │
+  │                                                              │
+  │ // 1. 合并 poly[0]和poly[1]的所有超平面                      │
+  │ hPoly = [A0|-b0; A1|-b1];                                    │
+  │ enumerateVs(hPoly, vPoly);                                    │
+  │ center = vPoly.rowwise().mean();  // 交集中心                 │
+  │                                                              │
+  │ // 2. 依次压入                                                │
+  │ center_list_[0] = polys_[0].vertices_.rowwise().mean();      │
+  │                   // 第一个多面体中心                         │
+  │ center_list_[1] = center;                                     │
+  │                   // 交集中心(合并poly0+poly1后)              │
+  │ center_list_[2] = polys_[1].vertices_.rowwise().mean();      │
+  │                   // 第二个多面体中心 = ★子目标★              │
+  │ center_list_[3] = polys_[2].vertices_.rowwise().mean();      │
+  │                   // 第三个多面体中心(若有)                   │
+  │ ... (后续多面体依次追加)                                      │
+  └──────────────────────────────────────────────────────────────┘
+
+================================================================================
+  七、分支选择与回溯
+================================================================================
+
+  7.1 updateCurrentNode() (line 1246-1308)
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 输入: node (当前节点, 引用传递可修改)                         │
+  │                                                              │
+  │ 情况1: node->child_.size() == 0 (没有子节点)                  │
+  │   if (node->parent_ != NULL):                                │
+  │     node->dead_end_ = true;           // 标记死路             │
+  │     backtrackFlag_ = true;            // 启动回溯             │
+  │     firstreplanafterbacktrack_ = true;                       │
+  │     points_for_backtrack.push_back(node->parent_->replan_pos_);│
+  │     nodes_for_backtrack.push_back(node);  // 记录死路节点     │
+  │     node = node->parent_;             // 回退到父节点         │
+  │     updateCurrentNode(node, ...);     // 递归(可能继续回溯)   │
+  │                                                              │
+  │ 情况2: node->child_.size() > 0 (有子节点)                     │
+  │   遍历所有子节点:                                             │
+  │     if (!child->dead_end_):                                  │
+  │       all_dead_end = false;                                  │
+  │       if (!backtrackFlag_):                                  │
+  │         if (!child->visited_):                               │
+  │           node = child;  all_visited = false;  break;        │
+  │           // ↑ 选第一个未访问的非死路子节点                    │
+  │         else: continue;                                       │
+  │       else:  // backtrackFlag_=true                          │
+  │         break;  // 回溯中不改变node                           │
+  │                                                              │
+  │   if (all_visited):  // 全部已访问                            │
+  │     // 重新遍历(允许重复访问非死路节点)                        │
+  │     for child in node->children:                              │
+  │       if (!child->dead_end_) {                                │
+  │         if (!backtrackFlag_) { node = child; }               │
+  │         break;                                                │
+  │       }                                                       │
+  │                                                              │
+  │   if (all_dead_end):  // 全部死路                             │
+  │     if (node->parent_ != NULL):                              │
+  │       node->dead_end_ = true;                                │
+  │       backtrackFlag_ = true;                                  │
+  │       firstreplanafterbacktrack_ = true;                     │
+  │       points_for_backtrack.push_back(node->parent_->replan_pos_);│
+  │       nodes_for_backtrack.push_back(node);                    │
+  │       node = node->parent_;                                  │
+  │       updateCurrentNode(node, ...);  // 递归                  │
+  └──────────────────────────────────────────────────────────────┘
+
+  7.2 ifGoBackToParentCanGetLowerCost() (line 1202-1244)
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 判断回溯到父节点尝试兄弟分支是否更优                           │
+  │                                                              │
+  │ 参数: node — 当前节点, mode — 判断模式                       │
+  │                                                              │
+  │ 前置条件:                                                    │
+  │   !node->root                                                │
+  │   node->parent_->child_.size() >= 2  (父节点有≥2个子节点)    │
+  │   node->child_.size() >= 1           (当前节点有≥1个子节点)  │
+  │                                                              │
+  │ 判断逻辑:                                                    │
+  │   index = (mode == 0) ? 0 : 1;  // 检查第index个子节点       │
+  │                                                              │
+  │   if (!node->child_[index]->dead_end_                        │
+  │       && !node->parent_->child_[1]->dead_end_):              │
+  │                                                              │
+  │     current_cost = node->child_[index]->cost_to_goal_;       │
+  │     back_cost = node->parent_->child_[1]->cost_to_goal_      │
+  │               + |node->replan_pos_ - node->parent_->replan_pos_|;│
+  │                                                              │
+  │     if (current_cost > back_cost + 0.55):                    │
+  │       return true;   // 回溯更优                             │
+  │                                                              │
+  │ 两种模式的触发场景:                                           │
+  │   mode=0: 正常重规划时检查                                    │
+  │           if true → backtrack: 压入[父位置, 兄弟位置] 2个点  │
+  │   mode=1: 回溯后首次重规划(first_replan_after_backtrack)检查  │
+  │           if true → 继续回溯: 只压入[父位置] 1个点            │
+  │           if false → 停止回溯, 正常重规划                     │
+  └──────────────────────────────────────────────────────────────┘
+
+  ⚠ 重要: mode=0 和 mode=1 回溯时压入的点数不同:
+
+  mode=0 回溯 (正常重规划中检测到):
+    points_for_backtrack_.clear();
+    points_for_backtrack_.push_back(node->parent_->replan_pos_);           // [0]
+    points_for_backtrack_.push_back(node->parent_->child_[1]->replan_pos_); // [1]
+    nodes_for_backtrack_.push_back(node);                                    // [0]
+    // ↑ 两步回溯: 先回父节点, 再去兄弟节点
+
+  mode=1 回溯 (回溯完成后首次重规划):
+    points_for_backtrack_.clear();
+    points_for_backtrack_.push_back(node->parent_->replan_pos_);  // [0] 只压1个
+    // 兄弟节点那一行(line 452)被注释掉了!
+    nodes_for_backtrack_.push_back(node);                          // [0]
+    // ↑ 一步回溯: 只回到父节点
+
+================================================================================
+  八、路径生成
+================================================================================
+
+  8.1 planGlobalPath() (line 110-210)
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 通过多面体中心生成从起点到终点的路径                           │
+  │                                                              │
+  │ ① 判断终点与多面体的关系:                                     │
+  │                                                              │
+  │   Case A: end_pos同时在poly[0]和poly[1]内                    │
+  │     goalInFirstTwoPoly_ = true;                              │
+  │     center_list = [start_pos, end_pos];                      │
+  │     // 直接路径                                               │
+  │                                                              │
+  │   Case B: end_pos只在poly[0]内, 且距center_list_[0] < 0.5m  │
+  │     goalInFirstTwoPoly_ = true;                              │
+  │     center_list = [start_pos, end_pos];                      │
+  │                                                              │
+  │   Case C: end_pos只在poly[1]内, 且距center_list_[2] < 0.5m  │
+  │     goalInFirstTwoPoly_ = true;                              │
+  │     center_list = [start_pos, center_list_[1], end_pos];     │
+  │     // 经过交集中心到终点                                     │
+  │                                                              │
+  │   Case D: 否则(目标不在前两个多面体内)                        │
+  │     goalInFirstTwoPoly_ = false;                             │
+  │     // 构建完整中心列表                                       │
+  │     center_list_temp = [start_pos];                          │
+  │     for i = 1 ... num_polys:  // ← 注意: 从索引1开始!       │
+  │       center_list_temp.push_back(center_list_[i]);           │
+  │       // 跳过 center_list_[0] (poly0中心, 离start_pos太近)  │
+  │                                                              │
+  │     // 截断: 如果终点比下一个中心更近, 就提前结束             │
+  │     for i in range(len(center_list_temp)-1):                 │
+  │       if |end_pos - c_i| < |c_{i+1} - c_i|:                 │
+  │         final_centers = [c_0...c_i, end_pos];                │
+  │         break;                                                │
+  │     if not early_break:                                       │
+  │       final_centers.push_back(end_pos);                      │
+  │                                                              │
+  │ ② 插值生成密集路径点                                          │
+  │   step_size = global_pt_dist_ (默认0.05m);                  │
+  │   for each segment (c_i → c_{i+1}):                          │
+  │     n = |c_{i+1}-c_i| / step_size;                          │
+  │     for j in range(n):                                       │
+  │       point_set.push_back(c_i + dir * j/n * step_size);     │
+  │   point_set.push_back(end_pos);                              │
+  │                                                              │
+  │ ③ 存储为 global_data_ (全局路径)                             │
+  └──────────────────────────────────────────────────────────────┘
+
+================================================================================
+  九、ALTRO 轨迹优化
+================================================================================
+
+  9.1 getTrajByALTRO() (line 873-1224)
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ ① 确定参考路径                                               │
+  │   node = backtrackFlag_ ? backtrack_node_ : current_node_;   │
+  │   end_pos_for_altro = backtrackFlag_                         │
+  │     ? points_for_backtrack_[0] : end_pos_;                   │
+  │                                                              │
+  │   分析终点与多面体的位置关系以确定center_list_:               │
+  │                                                              │
+  │   if (end_pos同时在poly[0]和poly[1]内):                      │
+  │     center_list_ = [odom_pos, end_pos];                      │
+  │     dist1 = |odom_pos - end_pos|; dist2 = 0;                │
+  │                                                              │
+  │   else if (odom_pos同时在poly[0]和poly[1]内):                │
+  │     center_list_ = [odom_pos, center_list_[2]];             │
+  │     dist1 = 0; dist2 = |odom_pos - center_list_[2]|;       │
+  │                                                              │
+  │   else if (end_pos在poly[0]内 && 不在poly[1]内):             │
+  │     center_list_ = [odom_pos, end_pos];                      │
+  │                                                              │
+  │   else if (end_pos在poly[1]内 && |c[2]-end_pos|<0.5):       │
+  │     center_list_ = [odom_pos, c[1], end_pos];               │
+  │                                                              │
+  │   else:                                                      │
+  │     center_list_ = [odom_pos, c[1], c[2]];                  │
+  │                                                              │
+  │ ② 计算两个路径段                                             │
+  │   dist1 = |c[0]→c[1]|;  dist2 = |c[1]→c[2]|;              │
+  │                                                              │
+  │   分配10个轨迹点到两段(按距离比例):                            │
+  │   if (dist2 == 0):                                           │
+  │     num1 = 10; num2 = 0;                                     │
+  │   else if (dist1 == 0):                                      │
+  │     num1 = 0; num2 = 10;                                     │
+  │   else:                                                      │
+  │     num1 = max(int(10 * dist1/(dist1+dist2)), 1);           │
+  │     num2 = 10 - num1;                                        │
+  │                                                              │
+  │ ③ 插值生成10个参考路径点 + 参考偏航角                         │
+  │   yaw_line1 = atan2(dir[0].y, dir[0].x);                    │
+  │   // 确保偏航角连续:                                         │
+  │   如果 |yaw_line1 - odom_yaw| > π/2, 翻转180°               │
+  │   第一段: 在c[0]→c[1]上均匀插值, 偏航线性过渡               │
+  │   第二段: 在c[1]→c[2]上均匀插值, 偏航线性过渡到goal_yaw     │
+  │                                                              │
+  │ ④ 设置ALTRO优化问题                                         │
+  │   状态空间(6维): x, y, z, roll, pitch, yaw                   │
+  │   控制空间(6维): vx, vy, vz, vroll, vpitch, vyaw            │
+  │                                                              │
+  │   初始状态: ref_path[0](x,y,0.3,0,0,odom_yaw)              │
+  │   终端状态: ref_path[10](x,y,0.3,0,0,ref_yaw[10])          │
+  │   时间跨度: tf = (dist1+dist2) / 0.15                       │
+  │                                                              │
+  │   约束: 每段使用对应多面体的SDP约束                           │
+  │     前num1段: poly[0]的线性约束 Ax ≤ b                      │
+  │     后num2段: poly[1]的线性约束 Ax ≤ b                      │
+  │                                                              │
+  │   代价: 跟踪参考路径(min ||x-x_ref||²) + 最小化控制量        │
+  │                                                              │
+  │ ⑤ 求解                                                      │
+  │   solver_al_ptr_->Solve();                                   │
+  │   ALTRO参数:                                                  │
+  │     penalty = 10                                             │
+  │     max_iters_total = 30                                     │
+  │     max_iters_outer = 5                                      │
+  │     max_iters_inner = 6                                      │
+  │     cost_tolerance = 8e-4                                    │
+  │     constraint_tolerance = 1e-3                              │
+  │                                                              │
+  │ ⑥ 输出: traj_from_altro_ (11个优化后的轨迹点)                │
+  └──────────────────────────────────────────────────────────────┘
+
+================================================================================
+  十、轨迹执行
+================================================================================
+
+  10.1 planFromCurrentTraj() (line 259-303)
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 从全局路径中提取当前位置前方指定距离的局部轨迹:               │
+  │                                                              │
+  │ ① 找全局路径中最近点的索引                                    │
+  │ ② 从该索引开始, 向前累积指定距离(planning_distance_)         │
+  │ ③ 计算每个路点的偏航角:                                      │
+  │     if (距终点>5个点): angle = atan2(path[i+1]-path[i])      │
+  │     else:          angle = goal_yaw                          │
+  │ ④ refineAngle(angle, last_angle) — 角度连续化                │
+  │     防止 ±π 附近的跳变                                        │
+  │ ⑤ 存入 local_traj_data_ (local_path_ + local_rpy_)          │
+  └──────────────────────────────────────────────────────────────┘
+
+  10.2 publishCmdCallback() (line 782-870)
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 从ALTRO轨迹中计算速度指令:                                    │
+  │                                                              │
+  │ ① 在 traj_from_altro_ 中找最近点                             │
+  │                                                              │
+  │ ② 计算期望速度(带位置误差反馈):                               │
+  │   if (接近终点):                                              │
+  │     v_x = (终点_x - odom_x)*1.5 + (0 - odom_vx)*0.1         │
+  │     v_y = (终点_y - odom_y)*1.2 + (0 - odom_vy)*0.1         │
+  │     v_z = (终点_z - odom_z)*0.2                              │
+  │     ω_z = (终点_yaw - odom_yaw)*1.2                          │
+  │   else:                                                      │
+  │     同上, 但目标点为轨迹的下一个点                             │
+  │                                                              │
+  │ ③ 速度限制:                                                   │
+  │   |v_x| ≤ 0.15, |v_y| ≤ 0.15, |v_z| ≤ 0.1, |ω_z| ≤ 0.5   │
+  │                                                              │
+  │ ④ 坐标变换到机器人坐标系                                      │
+  │   v_robot = Rotation(-odom_yaw) * v_world                    │
+  │                                                              │
+  │ ⑤ 发布 cmd_vel                                               │
+  └──────────────────────────────────────────────────────────────┘
+
+================================================================================
+  十一、重规划检测与触发
+================================================================================
+
+  11.1 replanCheckCallback() (line 605-729, 5Hz)
+
+  此函数仅在 EXEC_LOCAL 状态下执行。
+
+  ⚠ 重要: 回溯期间(backtrackFlag_=true)的整个分支代码被注释掉了
+          (line 621-636), 回溯检测由 achieve_goal() 在FSM主循环处理。
+
+  非回溯时的3个检测条件:
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 条件1: 无感兴趣射线 (连续3次检测)                             │
+  │                                                              │
+  │   if (interest_rays_.size() == 0):                           │
+  │     Tick1: flag1 = true;                                     │
+  │     Tick2: flag1 && !flag2 → flag2 = true;                  │
+  │     Tick3: flag1 && flag2 → REPLAN_TRAJ;                    │
+  │     // 3次连续检测 = 0.6秒 (5Hz × 3)                        │
+  │   else:                                                      │
+  │     重置 flag1, flag2;                                       │
+  │                                                              │
+  │ 条件2: 所有感兴趣射线偏离当前承诺方向 >100° (连续5次检测)    │
+  │                                                              │
+  │   for each interest_ray (i=0; i<size/2; i++):               │
+  │     ray = interest_rays_[2*i] - interest_rays_[2*i+1];      │
+  │     angle = acos(leading_ray · ray / (|leading_ray|·|ray|));│
+  │     if (angle < theta=100°):                                 │
+  │       all_away = false; break;                               │
+  │                                                              │
+  │   if (all_away):                                             │
+  │     Tick1: flag1 = true;                                     │
+  │     Tick2: flag1 && !flag2 → flag2 = true;                  │
+  │     Tick3: flag1 && flag2 && !flag3 → flag3 = true;         │
+  │     Tick4: flag1 && flag2 && flag3 && !flag4 → flag4 = true;│
+  │     Tick5: flag1 && flag2 && flag3 && flag4 → REPLAN_TRAJ;  │
+  │     // 5次连续检测 = 1.0秒 (5Hz × 5)                        │
+  │   else:                                                      │
+  │     重置所有4个flag;                                         │
+  │                                                              │
+  │ 条件3: 接近子目标                                             │
+  │   sub_goal = current_node_->center_list_[2];  // 子目标!     │
+  │   dist_to_sub_goal = |odom_pos[:2] - sub_goal[:2]|;         │
+  │                                                              │
+  │   if (dist_to_sub_goal < 0.15                                │
+  │       && !goalInFirstTwoPoly_):                              │
+  │     early_replan_flag_ = false;                              │
+  │     → REPLAN_TRAJ;                                           │
+  └──────────────────────────────────────────────────────────────┘
+
+  11.2 early_replan_flag_ (障碍物紧急重规划)
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 当 checkTrajCollision() 检测到路径上有障碍物时:               │
+  │                                                              │
+  │   early_replan_flag_ = true;                                 │
+  │   changeFSMExecState(REPLAN_TRAJ, "SAFETY");                │
+  │                                                              │
+  │ 在 REPLAN_TRAJ 中处理:                                       │
+  │   if (early_replan_flag_ && !backtrackFlag_):                │
+  │     current_node_->original_replan_pos_ = replan_pos_;       │
+  │     current_node_->replan_pos_ = odom_pos_;  // 更新子目标为  │
+  │     current_node_->obstacle_ = true;         // 当前位置     │
+  │   early_replan_flag_ = false;                                │
+  └──────────────────────────────────────────────────────────────┘
+
+  11.3 achieve_goal() (FSM主循环中调用, line 1228-1292)
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 在 EXEC_LOCAL 每次迭代中调用                                  │
+  │                                                              │
+  │ 回溯模式:                                                     │
+  │   target = points_for_backtrack_[0];  // 队列第一个回溯目标  │
+  │   if (|odom_pos_ - target| < goal_tolerance_ * 3):           │
+  │     // goal_tolerance_ = 0.15, 所以阈值 = 0.45m              │
+  │                                                              │
+  │     // 从队列中移除当前回溯目标                                │
+  │     points_for_backtrack_.erase(begin());                     │
+  │     nodes_for_backtrack_.erase(begin());                      │
+  │                                                              │
+  │     if (队列为空):                                            │
+  │       // 清理回溯临时节点                                     │
+  │       delete backtrack_node_ children;                       │
+  │       backtrackFlag_ = false;                                 │
+  │       firstreplanafterbacktrack_ = true;  // ← 关键标记!     │
+  │       stopRobot();                                           │
+  │     changeFSMExecState(REPLAN_TRAJ);  // 进入重规划          │
+  │     return true;                                             │
+  │                                                              │
+  │ 正常模式:                                                     │
+  │   if (|odom_pos_ - end_pos_| < goal_tolerance_ * 3):         │
+  │     // 到达最终目标!                                          │
+  │     have_goal_ = false;                                      │
+  │     stopRobot();                                             │
+  │     → WAIT_GOAL;                                             │
+  │     return true;                                             │
+  └──────────────────────────────────────────────────────────────┘
+
+================================================================================
+  十二、回溯机制详解
+================================================================================
+
+  12.1 回溯触发条件(3种情况)
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ ① updateCurrentNode 中: 所有子节点死路 或 无子节点            │
+  │    → 标记当前节点 dead_end_                                   │
+  │    → 压入回溯队列:                                            │
+  │      points_for_backtrack.push_back(parent->replan_pos_);    │
+  │      nodes_for_backtrack.push_back(current_node);             │
+  │    → 只压入1个点(回到父节点)                                  │
+  │                                                              │
+  │ ② ifGoBackToParentCanGetLowerCost(node, 0): 返回true         │
+  │    → 压入回溯队列:                                            │
+  │      points_for_backtrack_ = [parent->replan_pos_,           │
+  │                               parent->child_[1]->replan_pos_]│
+  │      // 压入2个点: 父节点 + 兄弟节点                          │
+  │      nodes_for_backtrack_ = [current_node];                  │
+  │                                                              │
+  │ ③ ifGoBackToParentCanGetLowerCost(node, 1): 返回true         │
+  │    (仅在 first_replan_after_backtrack=true 时调用)            │
+  │    → 压入回溯队列:                                            │
+  │      points_for_backtrack_ = [parent->replan_pos_]           │
+  │      // 只压入1个点(兄弟节点那行被注释了)                     │
+  │      nodes_for_backtrack_ = [current_node];                  │
+  └──────────────────────────────────────────────────────────────┘
+
+  12.2 回溯反向节点构建
+
+  当 robot 在回溯模式时(backtrackFlag_=true), 构建一个反向临时节点:
+
+    if (nodes_for_backtrack_.size() < 2):
+      // 最后一段回溯: 方向相同(父→子), 直接使用
+      backtrack_node_ = nodes_for_backtrack_[0];
+
+    else:
+      // 反向回溯: 创建反向路径
+      tmp_node = new GraphNode();
+      tmp_node->replan_pos_ = nodes_for_backtrack_[0]->center_list_[0];
+      //  ↑ 原始的第一个多面体中心(靠近当前位置)
+
+      tmp_node->center_list_.push_back(nodes_for_backtrack_[0]->center_list_[2]);
+      //  [0] = 原始子目标(原 c2)
+      tmp_node->center_list_.push_back(nodes_for_backtrack_[0]->center_list_[1]);
+      //  [1] = 原始交集中心(原 c_intersection)
+      tmp_node->center_list_.push_back(points_for_backtrack_[0]);
+      //  [2] = 父节点位置 = ★回溯目的地★
+
+      tmp_node->leading_ray_ = -nodes_for_backtrack_[0]->leading_ray_;
+      //  方向取反
+
+      tmp_node->polys_.push_back(nodes_for_backtrack_[0]->polys_[1]);
+      tmp_node->polys_.push_back(nodes_for_backtrack_[0]->polys_[0]);
+      //  多面体顺序也反转
+
+      backtrack_node_->child_.push_back(tmp_node);
+      backtrack_node_ = tmp_node;
+
+  然后: planGlobalPath(backtrack_node_, start_pos, points_for_backtrack_[0]);
+
+  12.3 回溯完成流程
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ achieve_goal() 检测到到达 points_for_backtrack_[0]:           │
+  │                                                              │
+  │ ① 删除队列头部:                                              │
+  │    points_for_backtrack_.erase(begin());                      │
+  │    nodes_for_backtrack_.erase(begin());                       │
+  │                                                              │
+  │ ② 检查队列是否为空:                                           │
+  │    如果为空 → 回溯全部完成:                                   │
+  │      - 清理回溯临时节点                                       │
+  │      - backtrackFlag_ = false;                                │
+  │      - firstreplanafterbacktrack_ = true;                    │
+  │      - stopRobot();                                          │
+  │    如果不为空 → 继续回溯(队列中还有下一个目标)                 │
+  │                                                              │
+  │ ③ changeFSMExecState(REPLAN_TRAJ);                           │
+  │    进入重规划 → 从父节点位置重新搜索                           │
+  │                                                              │
+  │ ④ 如果 firstreplanafterbacktrack_ = true:                    │
+  │    REPLAN_TRAJ 走 Branch B (回溯后首次重规划)                 │
+  │    - 调用 ifGoBackToParentCanGetLowerCost(node, 1)           │
+  │    - 如果仍需回溯 → 继续; 否则 → 正常重规划                   │
+  └──────────────────────────────────────────────────────────────┘
+
+  12.4 死路/已访问区域标记
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 死路标记 (getDeadEndPoly):                                    │
+  │   SeedDecomp3D at pos                                        │
+  │   bbox = Vec3f(1.0, 1.0, 0.5)  (1m范围)                     │
+  │   dilate(0.2)                                                │
+  │   → polys_deadend_.push_back(poly);                          │
+  │                                                              │
+  │ 已访问标记 (getVisitedPoly):                                  │
+  │   SeedDecomp3D at pos                                        │
+  │   bbox = Vec3f(0.5, 0.5, 0.2)  (0.5m范围)                   │
+  │   dilate(0.2)                                                │
+  │   → polys_visited_.push_back(poly);                          │
+  │                                                              │
+  │ 用途: 在 generatePolyhedronAtIntersection() 中,               │
+  │   如果新子目标的中心点落在死路或已访问多面体内,               │
+  │   则不创建该子节点(防止重复探索同一区域)                       │
+  └──────────────────────────────────────────────────────────────┘
+
+================================================================================
+  十三、完整参数表
+================================================================================
+
+  ┌─────────────────────────┬──────────┬──────────────────────────────┐
+  │ 参数                     │ 值       │ 说明                         │
+  ├─────────────────────────┼──────────┼──────────────────────────────┤
+  │ offset_x (椭圆延伸)      │ 0.1m     │ 椭圆沿线段方向的额外长度     │
+  │ local_bbox (近/中)       │ 0.7×0.4×0.5│ 线段近处/中间包围盒(m)   │
+  │ local_bbox (远)          │ 1.0×1.0×0.5│ 线段远处包围盒(m)        │
+  │ shortest_edge_robot      │ 0.32m    │ 可通过的最窄宽度             │
+  │ volume_threshold         │ ~0.576   │ 交集体积阈值=6×机器人体积    │
+  │                          │          │ (0.8×0.4×0.3×6)             │
+  │ goal_tolerance_          │ 0.15m    │ 子目标到达阈值               │
+  │ goal_tolerance_ * 3      │ 0.45m    │ 最终目标/回溯目标到达阈值    │
+  │ too_close 角度           │ ~41°     │ cos⁻¹(0.75), 方向重复判定   │
+  │ 方向偏离允许角            │ ~135°    │ cos⁻¹(-0.71), 最大偏离      │
+  │ 重规划方向阈值            │ 100°     │ 所有射线偏离此角度→重规划   │
+  │ ifGoBackToParent margin  │ 0.55m    │ 回溯额外代价阈值             │
+  │ max_vel                   │ 0.6 m/s  │ 最大速度                    │
+  │ max_acc                   │ 0.1 m/s² │ 最大加速度                  │
+  │ global_pt_dist_           │ 0.05m    │ 全局路径插值步长            │
+  │ planning_distance_        │ 3.0m     │ 局部轨迹规划距离            │
+  │ local_time_horizon_       │ 2.0s     │ 局部轨迹时间跨度            │
+  │ ray_max_dist              │ 3.0m     │ 感兴趣射线最大距离           │
+  │ 线段位置(近)              │ 0.05~0.45│ 沿射线的近线段范围(比例)    │
+  │ 线段位置(中)              │ 0.40~0.70│ 沿射线的中间线段范围(比例)  │
+  │ 线段位置(远)              │ 0.65~0.90│ 沿射线的远线段范围(比例)    │
+  │ FSM周期                   │ 0.2s     │ exec_timer_ = 5Hz           │
+  │ 重规划检测周期             │ 0.2s     │ replan_check_timer_ = 5Hz   │
+  │ 无射线重规划延迟           │ 0.6s     │ 3次连续检测 (3×0.2s)       │
+  │ 方向偏离重规划延迟         │ 1.0s     │ 5次连续检测 (5×0.2s)       │
+  │ 已访问膨胀半径             │ 0.5m     │ visited_poly bbox           │
+  │ 死路膨胀半径               │ 1.0m     │ dead_end_poly bbox          │
+  │ ALTRO trajectory points   │ 11 (0-10)│ 优化轨迹点数                │
+  │ ALTRO 状态维度             │ 6        │ x,y,z,roll,pitch,yaw        │
+  │ ALTRO 控制维度             │ 6        │ vx,vy,vz,vroll,vpitch,vyaw  │
+  │ ALTRO max_iters_total     │ 30       │ 最大总迭代                  │
+  │ ALTRO max_iters_outer     │ 5        │ 最大外层迭代                │
+  │ ALTRO cost_tolerance      │ 8e-4     │ 代价容差                    │
+  │ ALTRO constraint_tolerance│ 1e-3     │ 约束容差                    │
+  └─────────────────────────┴──────────┴──────────────────────────────┘
+
+================================================================================
+  十四、完整流程时序示例
+================================================================================
+
+  假设: 起点(-3.5,-3.5), 目标(3.5,3.5), 中间有障碍物需要绕行
+
+  ═══════════════════════════════════════════════════════════════
+  T=0.0s  FSM: INIT
+  ═══════════════════════════════════════════════════════════════
+    ① setStartNode(odom_pos)
+       root_node = new GraphNode
+       root_node->replan_pos_ = (-3.5, -3.5, z)
+       root_node->root = true
+       root_node->leading_ray_ = (0, 0, 0)
+
+    ② getVisitedPoly at root → 膨胀多面体 → polys_visited_[0]
+
+    ③ 收到goal → WAIT_GOAL → GEN_NEW_GLOBAL
+
+  ═══════════════════════════════════════════════════════════════
+  T=0.2s  FSM: GEN_NEW_GLOBAL
+  ═══════════════════════════════════════════════════════════════
+
+  Step 1: decomposePolys()
+    假设检测到4条感兴趣射线:
+      Ray A: near→far 方向85°  (上方)  dist=4.5→cap3.0
+      Ray B: near→far 方向335° (右下)  dist=3.0
+      Ray C: near→far 方向20°  (右上)  dist=0.8
+      Ray D: near→far 方向125° (左上)  dist=2.5
+
+    每条射线 → 3条线段 → 3个多面体 = 共12个多面体
+    每个多面体: find_ellipsoid→find_polyhedron→add_local_bbox
+    调用 setLinearConstraintsAndVertices → H→V转换
+
+  Step 2: sortPolyhedronArray()
+    4组, 每组3个多面体, 按cost排序:
+      Group 0 (Ray A, 85°): cost=9.90  ←最优
+      Group 1 (Ray B, 335°): cost=10.55
+      Group 2 (Ray C, 20°):  cost=10.60
+      Group 3 (Ray D, 125°): cost=11.59
+
+  Step 3: generatePolyhedronAtIntersection()
+    对每组:
+      Group 0: 交集够大 → [poly0_A, poly2_A]
+               canPass → true
+               根节点 → 添加子节点 child_A
+               child_A: replan_pos=poly1_A中心, leading_ray=85°方向
+               getCenterListForNode → [c0, c_intersect, c1(子目标), c2]
+
+      Group 1: → 添加子节点 child_B
+      Group 2: → 添加子节点 child_C
+      Group 3: 与child_A方向太近(too_close) → 跳过
+
+    当前FRTree:
+      root
+      ├── child_A (85°, cost=9.90, 子目标=(-3.40,-2.17))
+      ├── child_B (335°, cost=10.55, 子目标=(-2.00,-4.15))
+      └── child_C (20°, cost=10.60, 子目标=(-3.65,-3.44))
+
+  Step 4: updateCurrentNode()
+    root有3个子节点, 都不是dead_end, 都没visited
+    → 选 child_A (第一个非visited非dead)
+    → current_node_ = child_A
+    → 标记 visited_poly at child_A->replan_pos_
+
+  Step 5: current_node_->visited_ = true  (锁定!)
+
+  Step 6: planGlobalPath(child_A, start=(-3.5,-3.5), goal=(3.5,3.5))
+    目标不在poly0和poly1内 → Case D
+    center_list_temp = [start, c_intersect, c1, c2]
+    = [(-3.5,-3.5), 交集中心, (-3.40,-2.17), c2]
+    终点直连 → 路径: start→c_intersect→c1→c2→goal
+    插值步长0.05m → ~200个路径点
+
+  Step 7: getTrajByALTRO()
+    参考路径 → 10个轨迹点 → ALTRO优化 → 11个平滑轨迹点
+    traj_from_altro_ 存储
+
+  → EXEC_LOCAL
+
+  ═══════════════════════════════════════════════════════════════
+  T=0.4~3.0s  FSM: EXEC_LOCAL
+  ═══════════════════════════════════════════════════════════════
+
+  每0.2s: planFromCurrentTraj() → 局部轨迹
+  每0.2s: publishCmdCallback() → 速度指令 → 机器人移动
+  每0.2s: replanCheckCallback() → 检查重规划条件
+
+  机器人沿轨迹向上方移动:
+    (-3.50,-3.45) → (-3.40,-2.17) [子目标]
+
+  ═══════════════════════════════════════════════════════════════
+  T≈3.0s  到达子目标附近 → REPLAN_TRAJ
+  ═══════════════════════════════════════════════════════════════
+
+  replanCheckCallback检测:
+    dist_to_sub_goal = |pos - center_list_[2]| < 0.15m
+    → REPLAN_TRAJ
+
+  从新位置重新分解 → 创建更深层子节点:
+    child_A (当前节点)
+    └── child_A0 (新子节点, 指向更远处的自由空间)
+
+  updateCurrentNode() → current_node_ = child_A0
+  继续向目标方向探索...
+
+  ═══════════════════════════════════════════════════════════════
+  如果前方是死路...
+  ═══════════════════════════════════════════════════════════════
+
+  decomposePolys → 无可用方向(polys为空)
+  或 generatePolyhedronAtIntersection → 无子节点创建
+
+  updateCurrentNode() → child_A0.child_.size() == 0:
+    child_A0->dead_end_ = true;
+    backtrackFlag_ = true;
+    points_for_backtrack = [child_A->replan_pos_];  // 父位置
+    nodes_for_backtrack = [child_A0];                // 死路节点
+    current_node_ = child_A;  // 回退
+
+  构建回溯反向节点:
+    tmp->center_list_ = [原c2, 原c_intersect, child_A->replan_pos_]
+    tmp->leading_ray_ = -原leading_ray
+    planGlobalPath → 从当前位置沿着反向多面体回到child_A的位置
+
+  ═══════════════════════════════════════════════════════════════
+  到达child_A后...
+  ═══════════════════════════════════════════════════════════════
+
+  achieve_goal → 到达points_for_backtrack_[0]
+  → erase队列头 → 队列空 → 回溯完成
+  → backtrackFlag_ = false
+  → firstreplanafterbacktrack_ = true
+  → REPLAN_TRAJ (Branch B)
+
+  ifGoBackToParentCanGetLowerCost(child_A, mode=1) → false
+  → firstreplanafterbacktrack_ = false
+  → 从child_A位置正常重规划
+
+  child_A是root的子节点, 现在从它位置重新分解:
+    decomposePolys → 新方向
+    generatePolyhedronAtIntersection → 新子节点
+    updateCurrentNode → 选最优
+
+  → 继续探索, 最终到达目标(3.5,3.5)
+
+  ═══════════════════════════════════════════════════════════════
+  到达最终目标!
+  ═══════════════════════════════════════════════════════════════
+
+  achieve_goal() 正常模式:
+    dist_to_end_pos < 0.45m → 到达!
+    have_goal_ = false; stopRobot();
+    → WAIT_GOAL  (等待新目标)
+
+
+================================================================================
+  验证记录
+================================================================================
+
+  本文档所有描述已对照以下C++源文件逐行验证:
+    - dynamic_plan_fsm_pop.cpp       (FSM状态机, 1435行)
+    - dynamic_plan_manager_pop.cpp   (规划管理器, 1558行)
+    - global_graph.h/cpp             (图数据结构)
+    - line_segment.h                 (线段→椭圆→多面体)
+    - decomp_base.h                  (分解基类)
+    - ellipsoid.h                    (椭圆类)
+    - polyhedron.h                   (多面体类)
+
+  已验证关键点:
+    ✓ FSM 5状态及转换逻辑
+    ✓ INIT 根节点创建 + visited标记
+    ✓ decomposePolys 三条线段位置(0.05-0.45, 0.40-0.70, 0.65-0.90)
+    ✓ bbox 参数(近中:0.7×0.4×0.5, 远:1×1×0.5)
+    ✓ find_ellipsoid_2d 迭代收缩短轴
+    ✓ find_ellipsoid_3d 两阶段收缩(axes[1]→axes[2])
+    ✓ find_polyhedron closest_hyperplane 迭代构建
+    ✓ add_local_bbox 4(2D)/6(3D)个超平面
+    ✓ setLinearConstraintsAndVertices 在decomposePolys内部调用
+    ✓ sortPolyhedronArray 代价公式
+    ✓ estimateIntersectionVolumeAndGetNewPolyhedron 交集体积阈值
+    ✓ ifCanPassThroughShortestLine 最窄可通过性
+    ✓ getCenterListForNode center_list_[0,1,2,3...] 含义
+    ✓ generatePolyhedronAtIntersection 3种策略(root/正常/回溯)
+    ✓ too_close角度 cos⁻¹(0.75)≈41°
+    ✓ 方向偏离允许 cos⁻¹(-0.71)≈135°
+    ✓ updateCurrentNode 选择/死路/回溯逻辑
+    ✓ ifGoBackToParentCanGetLowerCost mode=0/1的差异
+    ✓ mode=0回溯压入2点, mode=1压入1点
+    ✓ planGlobalPath 跳过center_list_[0]
+    ✓ getTrajByALTRO 按距离比例分配轨迹段
+    ✓ replanCheckCallback 3/5次连续检测
+    ✓ 回溯期间replanCheckCallback全部注释
+    ✓ achieve_goal 回溯目标阈值0.45m
+    ✓ 回溯反向节点center_list/polys/leading_ray构建
+    ✓ early_replan_flag_ 障碍物紧急重规划
+    ✓ publishCmdCallback 速度限制 + 坐标变换
+
+  已验证无错误。
